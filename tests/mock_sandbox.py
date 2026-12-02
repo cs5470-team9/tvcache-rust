@@ -4,7 +4,7 @@ import asyncio
 import itertools
 import json
 from collections import Counter
-from typing import Dict, List, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from tvclient import Sandbox, ToolCall
 
@@ -13,10 +13,23 @@ FAST_CALL_SECONDS = 0.001
 
 
 class CommandToolCall(ToolCall):
-    def __init__(self, command: str, mutates: bool = True, slow: bool = False):
+    """delay overrides the slow/fast execution time; fails makes the sandbox
+    report an environment failure ("Failed to execute ...") after applying the
+    call. Neither is part of the cache key."""
+
+    def __init__(
+        self,
+        command: str,
+        mutates: bool = True,
+        slow: bool = False,
+        delay: Optional[float] = None,
+        fails: bool = False,
+    ):
         self.command = command
         self.mutates = mutates
         self.slow = slow
+        self.delay = delay
+        self.fails = fails
 
     def to_dict(self) -> dict:
         return {"command": self.command}
@@ -48,6 +61,8 @@ class MockSandbox(Sandbox):
     entered: Dict[str, asyncio.Event] = {}
     # serialized calls whose next execution raises (after passing its gate).
     raise_once: Set[str] = set()
+    # When set, fork() blocks until a test sets the event.
+    fork_gate: Optional[asyncio.Event] = None
     _counter = itertools.count()
 
     async def start(self) -> None:
@@ -57,6 +72,8 @@ class MockSandbox(Sandbox):
         MockSandbox.registry[self.env_id] = state
 
     async def fork(self) -> "MockSandbox":
+        if MockSandbox.fork_gate is not None:
+            await MockSandbox.fork_gate.wait()
         handle = MockSandbox(task_name=self.task_name, env_id=f"env-{next(MockSandbox._counter)}")
         MockSandbox.registry[handle.env_id] = list(MockSandbox.registry.get(self.env_id, []))
         return handle
@@ -70,15 +87,18 @@ class MockSandbox(Sandbox):
         if serialized in MockSandbox.raise_once:
             MockSandbox.raise_once.discard(serialized)
             raise RuntimeError(f"sandbox crashed while executing {serialized}")
-        await asyncio.sleep(
-            SLOW_CALL_SECONDS if getattr(tool_call, "slow", False) else FAST_CALL_SECONDS
-        )
+        delay = getattr(tool_call, "delay", None)
+        if delay is None:
+            delay = SLOW_CALL_SECONDS if getattr(tool_call, "slow", False) else FAST_CALL_SECONDS
+        await asyncio.sleep(delay)
         MockSandbox.execute_log.append((self.env_id, serialized))
         state = MockSandbox.registry[self.env_id]
         if getattr(tool_call, "command", None) == "cat":
             return f"state:{json.dumps(state)}"
         if tool_call.will_mutate_state():
             state.append(serialized)
+        if getattr(tool_call, "fails", False):
+            return f"Failed to execute {serialized}"
         return f"result:{serialized}"
 
     async def stop(self) -> None:
