@@ -55,8 +55,19 @@ run_python test_client.py --port "$PORT"
 for test in tests/test_*.py; do
     case "$(basename "$test")" in
         test_client.py | test_eviction.py | test_ttl_eviction.py | test_sandbox_lifecycle.py) ;;
+        test_turns*.py) ;;
         *) run_python "$(basename "$test")" ;;
     esac
+done
+stop_server
+
+# The parallel-turn tests leave hundreds of snapshots behind, which would push
+# test_tvclient.py's server-wide eviction (limit 200) past its own sandboxes,
+# so they get a fresh server of their own.
+echo "=== parallel-turn tests (no eviction)"
+start_server --eviction-policy=none
+for test in tests/test_turns*.py; do
+    run_python "$(basename "$test")"
 done
 stop_server
 
